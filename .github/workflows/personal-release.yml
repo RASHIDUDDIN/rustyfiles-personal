@@ -80,7 +80,6 @@ jobs:
       - name: Pack installer and update feed
         shell: pwsh
         run: |
-          $authors = "$([char]0x00D6)zer G$([char]0x00FC)zel"
           $signScript = Join-Path $PWD "scripts/vpk-sign.ps1"
           $launcher = Join-Path $PWD "launcher/x64/rustyfiles-launcher.exe"
           vpk pack `
@@ -90,7 +89,7 @@ jobs:
             -e rustyfiles.exe `
             -r win-x64 `
             --packTitle rustyfiles `
-            --packAuthors $authors `
+            --packAuthors "Rashid" `
             -i crates/rf-app/assets/rustyfiles.ico `
             -s crates/rf-app/assets/splash.gif `
             --splashProgressColor "#ff6a1a" `

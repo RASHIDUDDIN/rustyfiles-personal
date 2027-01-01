@@ -9,15 +9,16 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::thread::JoinHandle;
 
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, GetKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_NUMLOCK, VK_RWIN, VK_SHIFT};
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, EVENT_SYSTEM_FOREGROUND, GUI_INMENUMODE, GUI_POPUPMENUMODE, GUITHREADINFO,
-    GetForegroundWindow, GetGUIThreadInfo, GetMessageW, GetParent, GetWindowThreadProcessId, HHOOK, KBDLLHOOKSTRUCT,
-    LLKHF_ALTDOWN, LLKHF_INJECTED, MSG, PostThreadMessageW, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx,
-    WH_KEYBOARD_LL, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_KEYDOWN, WM_QUIT,
+    GetForegroundWindow, GetGUIThreadInfo, GetMessageW, GetParent, GetWindowRect, GetWindowThreadProcessId, HHOOK,
+    KBDLLHOOKSTRUCT, LLKHF_ALTDOWN, LLKHF_INJECTED, MSG, MSLLHOOKSTRUCT, PostThreadMessageW, SetWindowsHookExW,
+    TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
+    WM_KEYDOWN, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_QUIT, WM_RBUTTONDOWN,
 };
 
 use crate::look::target::class_of;
@@ -122,13 +123,15 @@ fn is_list_focused(hwnd: HWND, is_dialog: bool) -> bool {
     !is_dialog || inside_shell_view(info.hwndFocus)
 }
 
-fn key_to_char(vk: u32, shift: bool) -> Option<char> {
+fn key_to_char(vk: u32, shift: bool, numlock: bool) -> Option<char> {
     match vk {
         0x41..=0x5A => {
             let base = (vk as u8 - 0x41) + if shift { b'A' } else { b'a' };
             Some(base as char)
         }
         0x30..=0x39 if !shift => Some((b'0' + (vk as u8 - 0x30)) as char),
+        // Numpad digits (0-9) only while Num Lock is on so arrows/Home/End/PgUp/PgDn still work when it is off.
+        0x60..=0x69 if numlock => Some((b'0' + (vk as u8 - 0x60)) as char),
         _ => None,
     }
 }
@@ -155,7 +158,8 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
             if target != 0 {
                 let is_dialog = TARGET_IS_DIALOG.load(Ordering::Acquire);
                 let shift = unsafe { GetAsyncKeyState(VK_SHIFT.0 as i32) } < 0;
-                if let Some(ch) = key_to_char(info.vkCode, shift) {
+                let numlock = unsafe { GetKeyState(VK_NUMLOCK.0 as i32) } & 1 != 0;
+                if let Some(ch) = key_to_char(info.vkCode, shift, numlock) {
                     let hwnd = HWND(target as *mut _);
                     if fg == hwnd && is_list_focused(hwnd, is_dialog) {
                         let sent = TX.with(|t| t.borrow().as_ref().is_some_and(|tx| tx.send((ch, target)).is_ok()));
@@ -254,9 +258,119 @@ pub fn set(enabled: bool) -> bool {
     w.is_some()
 }
 
+// ---------------------------------------------------------------- click-outside watcher for HyperSearch
+
+static POPUP_HWND: AtomicIsize = AtomicIsize::new(0);
+static ON_OUTSIDE_CLICK: Mutex<Option<Box<dyn Fn() + Send>>> = Mutex::new(None);
+thread_local! {
+    static CLICK_TX: RefCell<Option<std::sync::mpsc::Sender<()>>> = const { RefCell::new(None) };
+}
+
+fn point_outside_rect(x: i32, y: i32, left: i32, top: i32, right: i32, bottom: i32) -> bool {
+    x < left || x >= right || y < top || y >= bottom
+}
+
+unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code >= 0 && matches!(wparam.0 as u32, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN) {
+        let hwnd = POPUP_HWND.load(Ordering::Acquire);
+        if hwnd != 0 {
+            let info = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
+            let mut r = RECT::default();
+            if unsafe { GetWindowRect(HWND(hwnd as *mut _), &mut r) }.is_ok()
+                && point_outside_rect(info.pt.x, info.pt.y, r.left, r.top, r.right, r.bottom)
+            {
+                CLICK_TX.with(|slot| {
+                    if let Some(tx) = slot.borrow().as_ref() {
+                        let _ = tx.send(());
+                    }
+                });
+            }
+        }
+    }
+    unsafe { CallNextHookEx(None, code, wparam, lparam) }
+}
+
+struct OutsideClickWatch {
+    thread_id: u32,
+    hook_thread: Option<JoinHandle<()>>,
+    dispatch_thread: Option<JoinHandle<()>>,
+}
+
+impl OutsideClickWatch {
+    fn start(hwnd: isize) -> Option<Self> {
+        POPUP_HWND.store(hwnd, Ordering::Release);
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let (tid_tx, tid_rx) = std::sync::mpsc::channel::<u32>();
+        let dispatch_thread = std::thread::Builder::new()
+            .name("rf-qs-click-cb".into())
+            .spawn(move || {
+                while rx.recv().is_ok() {
+                    if let Some(f) = ON_OUTSIDE_CLICK.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
+                        f();
+                    }
+                }
+            })
+            .ok()?;
+        let hook_thread = std::thread::Builder::new()
+            .name("rf-qs-click".into())
+            .spawn(move || {
+                CLICK_TX.with(|slot| *slot.borrow_mut() = Some(tx));
+                let _ = tid_tx.send(unsafe { GetCurrentThreadId() });
+                let Ok(hook) = (unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), None, 0) }) else {
+                    CLICK_TX.with(|slot| *slot.borrow_mut() = None);
+                    return;
+                };
+                let mut msg = MSG::default();
+                while unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
+                    unsafe {
+                        let _ = TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                }
+                unsafe {
+                    let _ = UnhookWindowsHookEx(hook);
+                }
+                CLICK_TX.with(|slot| *slot.borrow_mut() = None);
+            })
+            .ok()?;
+        let thread_id = tid_rx.recv().ok()?;
+        Some(Self { thread_id, hook_thread: Some(hook_thread), dispatch_thread: Some(dispatch_thread) })
+    }
+}
+
+impl Drop for OutsideClickWatch {
+    fn drop(&mut self) {
+        POPUP_HWND.store(0, Ordering::Release);
+        unsafe {
+            let _ = PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
+        }
+        if let Some(t) = self.hook_thread.take() {
+            let _ = t.join();
+        }
+        if let Some(t) = self.dispatch_thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+/// Registers the callback fired when the user clicks anywhere outside the open HyperSearch window.
+pub fn set_outside_click_handler(f: impl Fn() + Send + 'static) {
+    *ON_OUTSIDE_CLICK.lock().unwrap_or_else(|p| p.into_inner()) = Some(Box::new(f));
+}
+
+/// Starts or stops the temporary click-outside hook while HyperSearch is open (`None` stops it).
+pub fn watch_outside_clicks(hwnd: Option<isize>) {
+    static WATCH: Mutex<Option<OutsideClickWatch>> = Mutex::new(None);
+    let mut w = WATCH.lock().unwrap_or_else(|p| p.into_inner());
+    *w = None;
+    if let Some(h) = hwnd.filter(|&h| h != 0) {
+        *w = OutsideClickWatch::start(h);
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{is_list_class, key_to_char};
+    use super::{is_list_class, key_to_char, point_outside_rect};
 
     #[test]
     fn only_file_list_classes_trigger_type_to_search() {
@@ -271,11 +385,22 @@ mod tests {
 
     #[test]
     fn maps_letters_and_unshifted_digits_only() {
-        assert_eq!(key_to_char(0x41, false), Some('a'));
-        assert_eq!(key_to_char(0x5A, true), Some('Z'));
-        assert_eq!(key_to_char(0x30, false), Some('0'));
-        assert_eq!(key_to_char(0x39, false), Some('9'));
-        assert_eq!(key_to_char(0x31, true), None);
-        assert_eq!(key_to_char(0x20, false), None);
+        assert_eq!(key_to_char(0x41, false, true), Some('a'));
+        assert_eq!(key_to_char(0x5A, true, true), Some('Z'));
+        assert_eq!(key_to_char(0x30, false, false), Some('0'));
+        assert_eq!(key_to_char(0x39, false, false), Some('9'));
+        assert_eq!(key_to_char(0x31, true, true), None);
+        assert_eq!(key_to_char(0x60, false, true), Some('0'));
+        assert_eq!(key_to_char(0x69, false, true), Some('9'));
+        assert_eq!(key_to_char(0x60, false, false), None);
+        assert_eq!(key_to_char(0x20, false, true), None);
+    }
+
+    #[test]
+    fn detects_clicks_outside_hypersearch_window_rect() {
+        assert!(!point_outside_rect(100, 100, 50, 50, 300, 200));
+        assert!(point_outside_rect(49, 100, 50, 50, 300, 200));
+        assert!(point_outside_rect(300, 100, 50, 50, 300, 200));
+        assert!(point_outside_rect(100, 201, 50, 50, 300, 200));
     }
 }

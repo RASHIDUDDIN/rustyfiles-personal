@@ -197,6 +197,26 @@ pub fn init(cx: &mut App) {
             }
         })
         .detach();
+        let (ctx, mut crx) = futures::channel::mpsc::unbounded::<()>();
+        rf_win::type_search::set_outside_click_handler(move || {
+            let _ = ctx.unbounded_send(());
+        });
+        cx.spawn(async move |cx| {
+            use futures::StreamExt;
+            while crx.next().await.is_some() {
+                cx.update(|cx| {
+                    let Some(w) = host(cx).window else { return };
+                    let wid = w.window_id();
+                    let keep = crate::fluent_menu::is_open_for(wid, cx)
+                        || rf_win::dnd::our_drag_running()
+                        || w.read_with(cx, |this, _| this.dragging || this.previewing).unwrap_or(false);
+                    if !keep {
+                        close(cx);
+                    }
+                });
+            }
+        })
+        .detach();
     }
     // the first press should not wait for "All apps" (about a second cold)
     if cx.global::<Settings>().quick_search {
@@ -1708,6 +1728,8 @@ pub(crate) fn window_open(cx: &App) -> bool {
 }
 
 pub fn close(cx: &mut App) {
+    #[cfg(windows)]
+    rf_win::type_search::watch_outside_clicks(None);
     if let Some(w) = host(cx).window.take() {
         let moved = w.update(cx, |this, window, cx| {
             let moved = this.moved_to(window, cx);
@@ -1907,7 +1929,13 @@ fn open_with(initial: Option<String>, cx: &mut App) {
         }
         cx.new(|cx| QuickSearch::new(images, ready, max_h, glassy, bar, origin, here, outside, switch_target, origin_view, origin_folder, initial, window, cx))
     }) {
-        Ok(w) => host(cx).window = Some(w),
+        Ok(w) => {
+            #[cfg(windows)]
+            if !test {
+                let _ = w.update(cx, |this, _, _| rf_win::type_search::watch_outside_clicks(Some(this.hwnd)));
+            }
+            host(cx).window = Some(w);
+        }
         Err(e) => log::warn!("quick search window: {e:#}"),
     }
 }
